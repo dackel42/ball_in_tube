@@ -1,120 +1,105 @@
-// VL53L1X – erster Verbindungstest fuer Raspberry Pi Pico 2 (RP2350)
+// Lueftertest: PWM-Steuerung ueber 2N7000 + Drehzahlmessung ueber Tacho
 //
 // Verdrahtung:
-//   Sensor VIN -> Pico 3V3(OUT)  (Pin 36)
-//   Sensor GND -> Pico GND       (Pin 38)
-//   Sensor SDA -> Pico GP4       (Pin 6)
-//   Sensor SCL -> Pico GP5       (Pin 7)
-//   XSHUT / GPIO1 vorerst offen lassen
+//   GP16 --[100 R]-- Gate 2N7000 (100k Gate->GND), Drain -> Luefter Pin 4 (PWM), Source -> GND
+//   GP17 -- Luefter Pin 3 (Tacho), 10k Pull-up nach 3V3 (Pin 36)
 //
-// Erwartete Ausgabe im seriellen Monitor:
-//   Geraet gefunden auf 0x29
-//   Boot-Status: 1, Sensor-ID: 0xEACC
+// Bedienung im seriellen Monitor (Zeichen senden):
+//   0..9  -> 0 %..90 %     f -> 100 %     + / - -> +/- 5 %
 
-#include <stdio.h>  
-#include <cstdint>
 #include <cstdio>
 #include "pico/stdlib.h"
-#include "hardware/i2c.h"
-#include "hardware/pio.h"
+#include "hardware/pwm.h"
 #include "hardware/clocks.h"
-#include "blink.pio.h"
-#include "vl53l1x.h"
 
-static i2c_inst_t* const I2C_PORT = i2c0;
-constexpr uint SDA_PIN = 4;
-constexpr uint SCL_PIN = 5;
+constexpr uint FAN_PWM_PIN  = 16;
+constexpr uint FAN_TACH_PIN = 17;
+constexpr uint32_t PWM_FREQ_HZ = 25000;          // Intel-Spec fuer 4-Pin-Luefter
+constexpr uint32_t TACH_MIN_INTERVAL_US = 2000;  // Stoerimpulse ausfiltern (Luefter < 15000 U/min)
 
-constexpr uint16_t TIMING_BUDGET_MS = 20;   // Messdauer pro Wert
-constexpr uint16_t PERIOD_MS        = 20;   // Abstand der Messungen -> ~20 Hz
+static uint slice;
+static uint channel;
+static uint16_t wrap;
 
-// PIO Blinking example 
-void blink_pin_forever(PIO pio, uint sm, uint offset, uint pin, uint freq) {
-    blink_program_init(pio, sm, offset, pin);
-    pio_sm_set_enabled(pio, sm, true);
+// --- Tacho: Impulse per Interrupt zaehlen ---------------------------------
+static volatile uint32_t tach_pulses = 0;
+static volatile uint64_t last_pulse_us = 0;
 
-    //printf("Blinking pin %d at %d Hz\n", pin, freq);
+void tach_irq(uint gpio, uint32_t events) {
+    uint64_t now = time_us_64();
+    if (now - last_pulse_us >= TACH_MIN_INTERVAL_US) {
+        ++tach_pulses;
+        last_pulse_us = now;
+    }
+}
 
-    // PIO counter program takes 3 more cycles in total than we pass as
-    // input (wait for n + 1; mov; jmp)
-    pio->txf[sm] = (clock_get_hz(clk_sys) / (2 * freq)) - 3;
+// --- PWM ------------------------------------------------------------------
+void fan_init() {
+    gpio_set_function(FAN_PWM_PIN, GPIO_FUNC_PWM);
+    slice   = pwm_gpio_to_slice_num(FAN_PWM_PIN);
+    channel = pwm_gpio_to_channel(FAN_PWM_PIN);
+
+    // Teiler 1: 150 MHz / 25 kHz = 6000 Takte pro Periode -> wrap = 5999
+    wrap = static_cast<uint16_t>(clock_get_hz(clk_sys) / PWM_FREQ_HZ - 1);
+
+    pwm_config cfg = pwm_get_default_config();
+    pwm_config_set_clkdiv(&cfg, 1.0f);
+    pwm_config_set_wrap(&cfg, wrap);
+    // Der 2N7000 invertiert (GPIO high -> Luefter-PWM low), daher Ausgang invertieren
+    pwm_config_set_output_polarity(&cfg, channel == PWM_CHAN_A, channel == PWM_CHAN_B);
+    pwm_init(slice, &cfg, true);
+}
+
+void fan_set_percent(int percent) {
+    if (percent < 0)   percent = 0;
+    if (percent > 100) percent = 100;
+    uint32_t level = (static_cast<uint32_t>(wrap) + 1) * percent / 100;
+    pwm_set_chan_level(slice, channel, static_cast<uint16_t>(level));
 }
 
 int main() {
+    // Luefter zuerst einstellen: bis dahin laeuft er auf 100 % (Gate per Pull-down aus)
+    fan_init();
+    int duty = 30;
+    fan_set_percent(duty);
+
     stdio_init_all();
-    sleep_ms(3000);  // Zeit, um den seriellen Monitor zu oeffnen
+    sleep_ms(3000);   // Zeit, um den seriellen Monitor zu oeffnen
 
-    i2c_init(I2C_PORT, 400 * 1000);           // 400 kHz Fast Mode
-    gpio_set_function(SDA_PIN, GPIO_FUNC_I2C);
-    gpio_set_function(SCL_PIN, GPIO_FUNC_I2C);
-    gpio_pull_up(SDA_PIN);                    // schwache interne Pull-ups;
-    gpio_pull_up(SCL_PIN);                    // die meisten Module haben eigene
+    gpio_init(FAN_TACH_PIN);
+    gpio_set_dir(FAN_TACH_PIN, GPIO_IN);   // externer 10k Pull-up nach 3V3
+    gpio_set_irq_enabled_with_callback(FAN_TACH_PIN, GPIO_IRQ_EDGE_FALL, true, &tach_irq);
 
-    VL53L1X sensor(I2C_PORT);
+    printf("Lueftertest: PWM %lu Hz, wrap %u\n",
+           static_cast<unsigned long>(PWM_FREQ_HZ), wrap);
+    printf("Tasten: 0..9 = 0..90 %%, f = 100 %%, +/- = +/-5 %%\n");
 
-    // Initialisierung; bei Fehler jede Sekunde Meldung ausgeben statt still zu haengen
-    while (!sensor.init()) {
-        printf("Sensor-Initialisierung fehlgeschlagen - Verdrahtung pruefen\n");
-        sleep_ms(1000);
-    }
-
-    bool ok = sensor.setDistanceMode(VL53L1X::DistanceMode::Short)
-           && sensor.setTimingBudgetMs(TIMING_BUDGET_MS)
-           && sensor.setInterMeasurementMs(PERIOD_MS)
-           && sensor.startRanging();
-    if (!ok) {
-        while (true) {
-            printf("Sensor-Konfiguration fehlgeschlagen\n");
-            sleep_ms(1000);
-        }
-    }
-
-    printf("VL53L1X bereit: Short-Modus, %u ms Timing-Budget\n", TIMING_BUDGET_MS);
-
-    uint32_t count = 0;
     absolute_time_t window_start = get_absolute_time();
 
     while (true) {
-        
-        // PIO Blinking example
-        PIO pio = pio0;
-        uint offset = pio_add_program(pio, &blink_program);
-        // printf("Loaded program at %d\n", offset);
-        // #ifdef PICO_DEFAULT_LED_PIN
-        blink_pin_forever(pio, 0, offset, PICO_DEFAULT_LED_PIN, 3);
-        // #else
-        // blink_pin_forever(pio, 0, offset, 6, 10);
-        // #endif
-
-        bool ready = false;
-        if (!sensor.dataReady(ready)) {
-            printf("I2C-Fehler beim Abfragen\n");
-            sleep_ms(100);
-            continue;
-        }
-        if (!ready) {
-            sleep_us(500);   // kurz warten, nicht ununterbrochen den Bus belasten
-            continue;
+        // Eingabe vom seriellen Monitor (nicht blockierend)
+        int c = getchar_timeout_us(0);
+        if (c != PICO_ERROR_TIMEOUT) {
+            if (c >= '0' && c <= '9') duty = (c - '0') * 10;
+            else if (c == 'f')        duty = 100;
+            else if (c == '+')        duty += 5;
+            else if (c == '-')        duty -= 5;
+            if (duty < 0)   duty = 0;
+            if (duty > 100) duty = 100;
+            fan_set_percent(duty);
+            printf("-> PWM %d %%\n", duty);
         }
 
-        VL53L1X::Measurement m{};
-        if (!sensor.readMeasurement(m)) {
-            printf("I2C-Fehler beim Lesen\n");
-            continue;
-        }
-
-        uint32_t t_ms = to_ms_since_boot(get_absolute_time());
-        printf("%8lu ms  %5u mm  Status %3u (%s)\n",
-               static_cast<unsigned long>(t_ms), m.distance_mm, m.range_status,
-               VL53L1X::statusText(m.range_status));
-
-        // Einmal pro Sekunde die tatsaechliche Messrate ausgeben
-        ++count;
+        // Alle 1 s Drehzahl ausgeben (2 Impulse pro Umdrehung)
         int64_t dt_us = absolute_time_diff_us(window_start, get_absolute_time());
         if (dt_us >= 1000000) {
-            printf("--- Messrate: %.1f Hz ---\n", count * 1e6 / static_cast<double>(dt_us));
-            count = 0;
+            uint32_t pulses = tach_pulses;
+            tach_pulses = 0;
             window_start = get_absolute_time();
+            double rpm = pulses / 2.0 * 60.0e6 / static_cast<double>(dt_us);
+            printf("PWM %3d %%   %5.0f U/min\n", duty, rpm);
         }
+
+        sleep_ms(10);
     }
 }
